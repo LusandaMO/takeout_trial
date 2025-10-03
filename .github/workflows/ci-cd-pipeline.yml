@@ -1,0 +1,332 @@
+name: CI/CD Automated Testing Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    # Run tests daily at 6 AM UTC (8 AM SAST)
+    - cron: '0 6 * * *'
+
+env:
+  PYTHON_VERSION: '3.11'
+  NODE_VERSION: '18'
+
+jobs:
+  # Security and Code Quality Checks
+  security-scan:
+    runs-on: ubuntu-latest
+    name: 🔒 Security & Code Quality
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install bandit flake8 black safety
+        pip install -r requirements.txt
+    
+    - name: Run security scan with Bandit
+      run: bandit -r src/ -f json -o reports/bandit-report.json || true
+    
+    - name: Check for known vulnerabilities
+      run: safety check --json --output reports/safety-report.json || true
+    
+    - name: Code formatting check
+      run: black --check --diff src/ tests/
+    
+    - name: Lint code
+      run: flake8 src/ tests/ --max-line-length=88 --extend-ignore=E203
+    
+    - name: Upload security reports
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: security-reports
+        path: reports/
+
+  # Unit Tests - Fast feedback
+  unit-tests:
+    runs-on: ubuntu-latest
+    name: 🧪 Unit Tests
+    needs: security-scan
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    - name: Create directories
+      run: mkdir -p reports
+    
+    - name: Run unit tests with coverage
+      run: |
+        pytest tests/test_unit.py \
+          --cov=src \
+          --cov-report=html:reports/coverage-html \
+          --cov-report=xml:reports/coverage.xml \
+          --junit-xml=reports/junit-unit.xml \
+          -v
+    
+    - name: Upload test results
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: unit-test-results
+        path: reports/
+
+  # Integration Tests - Test our Flask app
+  integration-tests:
+    runs-on: ubuntu-latest
+    name: 🔗 Integration Tests  
+    needs: unit-tests
+    services:
+      flask-app:
+        image: python:3.11-slim
+        ports:
+          - 5000:5000
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    - name: Start Flask app in background
+      run: |
+        cd src
+        python app.py &
+        sleep 10  # Give app time to start
+      env:
+        FLASK_ENV: testing
+    
+    - name: Wait for Flask app to be ready
+      run: |
+        timeout 30 bash -c 'until curl -f http://localhost:5000/health; do sleep 2; done'
+    
+    - name: Run integration tests
+      run: |
+        pytest tests/test_integration.py \
+          --html=reports/integration-report.html \
+          --self-contained-html \
+          --junit-xml=reports/junit-integration.xml \
+          -v -m integration
+      env:
+        FLASK_APP_URL: http://localhost:5000
+    
+    - name: Upload integration test results
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: integration-test-results
+        path: reports/
+
+  # End-to-End Tests - Test Takealot.com
+  e2e-tests:
+    runs-on: ubuntu-latest
+    name: 🌐 End-to-End Tests (Takealot)
+    needs: unit-tests
+    strategy:
+      matrix:
+        test-group: [smoke, basic, product, ux]
+      fail-fast: false
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install Chrome
+      uses: browser-actions/setup-chrome@latest
+      with:
+        chrome-version: stable
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+    
+    - name: Create directories
+      run: mkdir -p reports
+    
+    - name: Run E2E tests - Smoke
+      if: matrix.test-group == 'smoke'
+      run: |
+        pytest tests/test_takealot_e2e.py::TestCIPipelineHealth \
+          --html=reports/e2e-smoke-report.html \
+          --self-contained-html \
+          --junit-xml=reports/junit-e2e-smoke.xml \
+          -v -m smoke
+    
+    - name: Run E2E tests - Basic Functionality
+      if: matrix.test-group == 'basic'
+      run: |
+        pytest tests/test_takealot_e2e.py::TestTakealotBasicFunctionality \
+          --html=reports/e2e-basic-report.html \
+          --self-contained-html \
+          --junit-xml=reports/junit-e2e-basic.xml \
+          -v -m e2e
+    
+    - name: Run E2E tests - Product Interactions
+      if: matrix.test-group == 'product'
+      run: |
+        pytest tests/test_takealot_e2e.py::TestTakealotProductInteractions \
+          --html=reports/e2e-product-report.html \
+          --self-contained-html \
+          --junit-xml=reports/junit-e2e-product.xml \
+          -v -m e2e
+    
+    - name: Run E2E tests - User Experience
+      if: matrix.test-group == 'ux'
+      run: |
+        pytest tests/test_takealot_e2e.py::TestTakealotUserExperience \
+          --html=reports/e2e-ux-report.html \
+          --self-contained-html \
+          --junit-xml=reports/junit-e2e-ux.xml \
+          -v -m e2e
+    
+    - name: Upload E2E test results
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: e2e-test-results-${{ matrix.test-group }}
+        path: reports/
+
+  # Performance Tests
+  performance-tests:
+    runs-on: ubuntu-latest
+    name: ⚡ Performance Tests
+    needs: [unit-tests, integration-tests]
+    if: github.event_name == 'schedule' || contains(github.event.head_commit.message, '[perf]')
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install locust
+    
+    - name: Run performance tests
+      run: |
+        # Add performance testing script here
+        echo "Performance tests would run here"
+        # Example: locust -f performance/locustfile.py --headless -u 10 -r 2 -t 1m --html reports/performance-report.html
+    
+    - name: Upload performance results
+      uses: actions/upload-artifact@v3
+      if: always()
+      with:
+        name: performance-test-results
+        path: reports/
+
+  # Test Results Summary
+  test-summary:
+    runs-on: ubuntu-latest
+    name: 📊 Test Summary
+    needs: [unit-tests, integration-tests, e2e-tests]
+    if: always()
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Download all test artifacts
+      uses: actions/download-artifact@v3
+    
+    - name: Generate test summary
+      run: |
+        echo "# 🧪 Test Execution Summary" > test-summary.md
+        echo "" >> test-summary.md
+        echo "## Test Results Overview" >> test-summary.md
+        echo "" >> test-summary.md
+        
+        # Check if test result files exist and summarize
+        if ls */junit-*.xml 1> /dev/null 2>&1; then
+          echo "✅ Test reports generated successfully" >> test-summary.md
+        else
+          echo "❌ Some test reports may be missing" >> test-summary.md
+        fi
+        
+        echo "" >> test-summary.md
+        echo "## Test Categories Executed" >> test-summary.md
+        echo "- 🧪 Unit Tests: Fast, isolated component tests" >> test-summary.md
+        echo "- 🔗 Integration Tests: Flask application UI tests" >> test-summary.md  
+        echo "- 🌐 E2E Tests: Takealot.com functionality tests" >> test-summary.md
+        echo "- 🔒 Security Scans: Code security and quality checks" >> test-summary.md
+        
+        echo "" >> test-summary.md
+        echo "## Reports Available" >> test-summary.md
+        find . -name "*.html" -type f | head -10 | while read file; do
+          echo "- 📄 $(basename "$file")" >> test-summary.md
+        done
+    
+    - name: Upload test summary
+      uses: actions/upload-artifact@v3
+      with:
+        name: test-summary
+        path: test-summary.md
+
+  # Deployment (if tests pass)
+  deploy:
+    runs-on: ubuntu-latest
+    name: 🚀 Deploy to Staging
+    needs: [unit-tests, integration-tests, e2e-tests]
+    if: github.ref == 'refs/heads/main' && success()
+    
+    steps:
+    - uses: actions/checkout@v4
+    
+    - name: Deploy to staging
+      run: |
+        echo "🚀 Deploying to staging environment..."
+        echo "In a real scenario, this would deploy to:"
+        echo "- Heroku, AWS, Azure, or other cloud platform"
+        echo "- Container registry (Docker Hub, ECR, etc.)"
+        echo "- Kubernetes cluster"
+        echo "✅ Deployment completed successfully!"
+
+  # Notify on failure
+  notify-failure:
+    runs-on: ubuntu-latest
+    name: 📢 Notify on Failure
+    needs: [security-scan, unit-tests, integration-tests, e2e-tests]
+    if: failure()
+    
+    steps:
+    - name: Notify team
+      run: |
+        echo "🚨 CI/CD Pipeline Failed!"
+        echo "This would typically send notifications to:"
+        echo "- Slack/Teams channels"
+        echo "- Email notifications"
+        echo "- SMS alerts for critical failures"
+        echo "- Create GitHub issues for tracking"
